@@ -244,17 +244,15 @@ pm_comments_push(const pm_node_t *node, void *data) {
 }
 
 /*
- * Visit the given node and its descendants in post-order, attaching comments as
- * the nodes are visited.
+ * Push all of the children of the given node onto the stack, sorted by their
+ * starting location, so that they can be visited in source order.
  */
 static void
-pm_comments_visit(pm_comments_walk_t *walk, const pm_node_t *node) {
-    /* First, push all of the children of this node onto the stack. */
+pm_comments_enter(pm_comments_walk_t *walk, const pm_node_t *node) {
     size_t base = walk->stack.size;
     pm_visit_child_nodes(node, pm_comments_push, walk);
     size_t top = walk->stack.size;
 
-    /* Next, in-place sort the children by their starting location. */
     for (size_t index = base + 1; index < top; index++) {
         const pm_node_t *child = walk->stack.nodes[index];
         size_t insert = index;
@@ -266,12 +264,14 @@ pm_comments_visit(pm_comments_walk_t *walk, const pm_node_t *node) {
 
         walk->stack.nodes[insert] = child;
     }
+}
 
-    /* Next, visit all of the children so that they can claim comments. */
-    for (size_t index = base; index < top; index++) {
-        pm_comments_visit(walk, walk->stack.nodes[index]);
-    }
-
+/*
+ * Attach comments to the given node once all of its children, which are on the
+ * stack between base and top, have claimed theirs.
+ */
+static void
+pm_comments_leave(pm_comments_walk_t *walk, const pm_node_t *node, size_t base, size_t top) {
     uint32_t start = node->location.start;
     uint32_t end = PM_LOCATION_END(&node->location);
     uint32_t after = pm_comments_seek(walk, end);
@@ -372,6 +372,79 @@ pm_comments_visit(pm_comments_walk_t *walk, const pm_node_t *node) {
 
     /* Truncate the stack back to the base size. */
     walk->stack.size = base;
+}
+
+/* A node whose children are being visited, in the walk below. */
+typedef struct {
+    /* The node being visited. */
+    const pm_node_t *node;
+
+    /* The index of the node's first child on the walk's stack. */
+    size_t base;
+
+    /* The index just past the node's last child on the walk's stack. */
+    size_t top;
+
+    /* The index of the next child to visit on the walk's stack. */
+    size_t next;
+} pm_comments_frame_t;
+
+/* A stack of the nodes that are being visited, outermost first. */
+typedef struct {
+    /* The frames on the stack. */
+    pm_comments_frame_t *frames;
+
+    /* The number of frames on the stack. */
+    size_t size;
+
+    /* The number of frames that fit in the current allocation. */
+    size_t capacity;
+} pm_comments_frames_t;
+
+/*
+ * Start visiting the given node by pushing its children onto the walk's stack
+ * and a frame for it onto the frames stack.
+ */
+static void
+pm_comments_frames_push(pm_comments_walk_t *walk, pm_comments_frames_t *frames, const pm_node_t *node) {
+    if (frames->size == frames->capacity) {
+        if (PRISM_UNLIKELY(frames->capacity > SIZE_MAX / 2)) pm_overflow();
+
+        size_t capacity = frames->capacity == 0 ? 64 : frames->capacity * 2;
+        pm_comments_frame_t *next = PM_ARENA_ALLOC_ARRAY(walk->arena, pm_comments_frame_t, capacity);
+        if (frames->size > 0) memcpy(next, frames->frames, sizeof(pm_comments_frame_t) * frames->size);
+
+        frames->frames = next;
+        frames->capacity = capacity;
+    }
+
+    size_t base = walk->stack.size;
+    pm_comments_enter(walk, node);
+    frames->frames[frames->size++] = (pm_comments_frame_t) { .node = node, .base = base, .top = walk->stack.size, .next = base };
+}
+
+/*
+ * Visit the given node and its descendants in post-order, attaching comments as
+ * the nodes are visited. The walk keeps the nodes it is visiting on an explicit
+ * stack, so that long call chains and operator chains, which the parser builds
+ * in a loop, do not depend on the size of the C stack.
+ */
+static void
+pm_comments_visit(pm_comments_walk_t *walk, const pm_node_t *node) {
+    pm_comments_frames_t frames = { 0 };
+    pm_comments_frames_push(walk, &frames, node);
+
+    while (frames.size > 0) {
+        pm_comments_frame_t *frame = &frames.frames[frames.size - 1];
+
+        if (frame->next < frame->top) {
+            const pm_node_t *child = walk->stack.nodes[frame->next++];
+            pm_comments_frames_push(walk, &frames, child);
+        } else {
+            pm_comments_leave(walk, frame->node, frame->base, frame->top);
+            frames.size--;
+        }
+    }
 }
 
 /*
