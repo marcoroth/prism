@@ -5,11 +5,18 @@ typedef int pm_json_unused_t;
 
 #ifndef PRISM_EXCLUDE_JSON
 
+#include "prism/compiler/branch.h"
+#include "prism/compiler/fallthrough.h"
+#include "prism/internal/allocator.h"
 #include "prism/internal/buffer.h"
 #include "prism/internal/constant_pool.h"
 #include "prism/internal/double.h"
 #include "prism/internal/integer.h"
+#include "prism/internal/oom.h"
+#include "prism/internal/overflow.h"
 #include "prism/internal/parser.h"
+
+#include <string.h>
 
 static void
 pm_dump_json_constant(pm_buffer_t *buffer, const pm_parser_t *parser, pm_constant_id_t constant_id) {
@@ -29,105 +36,229 @@ pm_dump_json_location(pm_buffer_t *buffer, const pm_location_t *location) {
 }
 
 /**
- * Dump JSON to the given buffer.
+ * The number of frames that the JSON stack holds before it moves to the heap.
  */
-void
-pm_dump_json(pm_buffer_t *buffer, const pm_parser_t *parser, const pm_node_t *node) {
+#define PM_DUMP_JSON_STACK_INLINE_CAPACITY 64
+
+/**
+ * A node that is being dumped. The field and index record where dumping
+ * resumes once the child that interrupted it has been dumped.
+ */
+typedef struct {
+    /** The node being dumped. */
+    const pm_node_t *node;
+
+    /** The field to dump next, where 0 is the type and location. */
+    size_t field;
+
+    /** The element to dump next when the field is a list of nodes. */
+    size_t index;
+} pm_dump_json_frame_t;
+
+/**
+ * The explicit stack of nodes that are being dumped, so that dumping deeply
+ * nested trees does not depend on the size of the C stack.
+ */
+typedef struct {
+    /** The frames on the stack, the last of which is dumped next. */
+    pm_dump_json_frame_t *frames;
+
+    /** The number of frames on the stack. */
+    size_t size;
+
+    /** The number of frames that fit in the current allocation. */
+    size_t capacity;
+
+    /** The storage used until the stack outgrows it. */
+    pm_dump_json_frame_t inline_frames[PM_DUMP_JSON_STACK_INLINE_CAPACITY];
+} pm_dump_json_stack_t;
+
+/**
+ * Push a frame onto the JSON stack, growing it onto the heap if necessary.
+ */
+static void
+pm_dump_json_stack_push(pm_dump_json_stack_t *stack, const pm_node_t *node, size_t field, size_t index) {
+    if (PRISM_UNLIKELY(stack->size == stack->capacity)) {
+        if (PRISM_UNLIKELY(stack->capacity > SIZE_MAX / 2)) pm_overflow();
+
+        size_t capacity = stack->capacity * 2;
+        if (PRISM_UNLIKELY(capacity > SIZE_MAX / sizeof(pm_dump_json_frame_t))) pm_overflow();
+
+        pm_dump_json_frame_t *frames;
+        if (stack->frames == stack->inline_frames) {
+            frames = (pm_dump_json_frame_t *) xmalloc(capacity * sizeof(pm_dump_json_frame_t));
+            if (PRISM_UNLIKELY(frames == NULL)) PRISM_OOM();
+            memcpy(frames, stack->inline_frames, stack->size * sizeof(pm_dump_json_frame_t));
+        } else {
+            frames = (pm_dump_json_frame_t *) xrealloc_sized(stack->frames, capacity * sizeof(pm_dump_json_frame_t), stack->capacity * sizeof(pm_dump_json_frame_t));
+            if (PRISM_UNLIKELY(frames == NULL)) PRISM_OOM();
+        }
+
+        stack->frames = frames;
+        stack->capacity = capacity;
+    }
+
+    stack->frames[stack->size++] = (pm_dump_json_frame_t) { .node = node, .field = field, .index = index };
+}
+
+/**
+ * Dump the given frame's node from its field onwards. When a field holds a
+ * child node, this pushes a frame to resume the node after that field and a
+ * frame for the child, and returns so that the child is dumped first.
+ */
+static void
+pm_dump_json_frame(pm_buffer_t *buffer, const pm_parser_t *parser, pm_dump_json_stack_t *stack, const pm_dump_json_frame_t *frame) {
+    const pm_node_t *node = frame->node;
+
     switch (PM_NODE_TYPE(node)) {
         <%- nodes.each do |node| -%>
         case <%= node.type %>: {
-            PM_BUFFER_APPEND_LITERAL(buffer, "{\"type\":\"<%= node.name %>\",\"location\":");
-
             const pm_<%= node.human %>_t *cast = (const pm_<%= node.human %>_t *) node;
-            pm_dump_json_location(buffer, &cast->base.location);
-            <%- [*node.flags, *node.fields].each_with_index do |field, index| -%>
+            <%- fields = [*node.flags, *node.fields] -%>
+            <%- if fields.any? { |field| field.is_a?(Prism::Template::NodeListField) } -%>
+            size_t list_index = frame->index;
+            <%- end -%>
 
-            // Dump the <%= field.name %> field
-            PM_BUFFER_APPEND_LITERAL(buffer, ",");
+            switch (frame->field) {
+                case 0:
+                    PM_BUFFER_APPEND_LITERAL(buffer, "{\"type\":\"<%= node.name %>\",\"location\":");
+                    pm_dump_json_location(buffer, &cast->base.location);
+            <%- fields.each_with_index do |field, index| -%>
+                    PRISM_FALLTHROUGH
+                case <%= index + 1 %>: {
+                    // Dump the <%= field.name %> field
+            <%- if !field.is_a?(Prism::Template::NodeListField) -%>
+                    PM_BUFFER_APPEND_LITERAL(buffer, ",");
             <%- if field.is_a?(Prism::Template::Flags) -%>
-            PM_BUFFER_APPEND_LITERAL(buffer, "\"flags\":");
+                    PM_BUFFER_APPEND_LITERAL(buffer, "\"flags\":");
             <%- else -%>
-            PM_BUFFER_APPEND_LITERAL(buffer, "\"<%= field.name %>\":");
+                    PM_BUFFER_APPEND_LITERAL(buffer, "\"<%= field.name %>\":");
+            <%- end -%>
             <%- end -%>
             <%- case field -%>
             <%- when Prism::Template::NodeField -%>
-            pm_dump_json(buffer, parser, (const pm_node_t *) cast-><%= field.name %>);
+                    pm_dump_json_stack_push(stack, node, <%= index + 2 %>, 0);
+                    pm_dump_json_stack_push(stack, (const pm_node_t *) cast-><%= field.name %>, 0, 0);
+                    return;
             <%- when Prism::Template::OptionalNodeField -%>
-            if (cast-><%= field.name %> != NULL) {
-                pm_dump_json(buffer, parser, (const pm_node_t *) cast-><%= field.name %>);
-            } else {
-                PM_BUFFER_APPEND_LITERAL(buffer, "null");
-            }
+                    if (cast-><%= field.name %> != NULL) {
+                        pm_dump_json_stack_push(stack, node, <%= index + 2 %>, 0);
+                        pm_dump_json_stack_push(stack, (const pm_node_t *) cast-><%= field.name %>, 0, 0);
+                        return;
+                    }
+
+                    PM_BUFFER_APPEND_LITERAL(buffer, "null");
             <%- when Prism::Template::NodeListField -%>
-            const pm_node_list_t *<%= field.name %> = &cast-><%= field.name %>;
-            pm_buffer_append_byte(buffer, '[');
+                    const pm_node_list_t *<%= field.name %> = &cast-><%= field.name %>;
 
-            for (size_t index = 0; index < <%= field.name %>->size; index++) {
-                if (index != 0) pm_buffer_append_byte(buffer, ',');
-                pm_dump_json(buffer, parser, <%= field.name %>->nodes[index]);
-            }
-            pm_buffer_append_byte(buffer, ']');
+                    if (list_index == 0) {
+                        PM_BUFFER_APPEND_LITERAL(buffer, ",");
+                        PM_BUFFER_APPEND_LITERAL(buffer, "\"<%= field.name %>\":");
+                        pm_buffer_append_byte(buffer, '[');
+                    }
+
+                    if (list_index < <%= field.name %>->size) {
+                        if (list_index != 0) pm_buffer_append_byte(buffer, ',');
+                        pm_dump_json_stack_push(stack, node, <%= index + 1 %>, list_index + 1);
+                        pm_dump_json_stack_push(stack, <%= field.name %>->nodes[list_index], 0, 0);
+                        return;
+                    }
+
+                    pm_buffer_append_byte(buffer, ']');
+                    list_index = 0;
             <%- when Prism::Template::StringField -%>
-            const pm_string_t *<%= field.name %> = &cast-><%= field.name %>;
-            pm_buffer_append_byte(buffer, '"');
-            pm_buffer_append_source(buffer, pm_string_source(<%= field.name %>), pm_string_length(<%= field.name %>), PM_BUFFER_ESCAPING_JSON);
-            pm_buffer_append_byte(buffer, '"');
+                    const pm_string_t *<%= field.name %> = &cast-><%= field.name %>;
+                    pm_buffer_append_byte(buffer, '"');
+                    pm_buffer_append_source(buffer, pm_string_source(<%= field.name %>), pm_string_length(<%= field.name %>), PM_BUFFER_ESCAPING_JSON);
+                    pm_buffer_append_byte(buffer, '"');
             <%- when Prism::Template::ConstantField -%>
-            pm_dump_json_constant(buffer, parser, cast-><%= field.name %>);
+                    pm_dump_json_constant(buffer, parser, cast-><%= field.name %>);
             <%- when Prism::Template::OptionalConstantField -%>
-            if (cast-><%= field.name %> != PM_CONSTANT_ID_UNSET) {
-                pm_dump_json_constant(buffer, parser, cast-><%= field.name %>);
-            } else {
-                PM_BUFFER_APPEND_LITERAL(buffer, "null");
-            }
+                    if (cast-><%= field.name %> != PM_CONSTANT_ID_UNSET) {
+                        pm_dump_json_constant(buffer, parser, cast-><%= field.name %>);
+                    } else {
+                        PM_BUFFER_APPEND_LITERAL(buffer, "null");
+                    }
             <%- when Prism::Template::ConstantListField -%>
-            const pm_constant_id_list_t *<%= field.name %> = &cast-><%= field.name %>;
-            pm_buffer_append_byte(buffer, '[');
+                    const pm_constant_id_list_t *<%= field.name %> = &cast-><%= field.name %>;
+                    pm_buffer_append_byte(buffer, '[');
 
-            for (size_t index = 0; index < <%= field.name %>->size; index++) {
-                if (index != 0) pm_buffer_append_byte(buffer, ',');
-                pm_dump_json_constant(buffer, parser, <%= field.name %>->ids[index]);
-            }
-            pm_buffer_append_byte(buffer, ']');
+                    for (size_t index = 0; index < <%= field.name %>->size; index++) {
+                        if (index != 0) pm_buffer_append_byte(buffer, ',');
+                        pm_dump_json_constant(buffer, parser, <%= field.name %>->ids[index]);
+                    }
+                    pm_buffer_append_byte(buffer, ']');
             <%- when Prism::Template::LocationField -%>
-            pm_dump_json_location(buffer, &cast-><%= field.name %>);
+                    pm_dump_json_location(buffer, &cast-><%= field.name %>);
             <%- when Prism::Template::OptionalLocationField -%>
-            if (cast-><%= field.name %>.length != 0) {
-                pm_dump_json_location(buffer, &cast-><%= field.name %>);
-            } else {
-                PM_BUFFER_APPEND_LITERAL(buffer, "null");
-            }
+                    if (cast-><%= field.name %>.length != 0) {
+                        pm_dump_json_location(buffer, &cast-><%= field.name %>);
+                    } else {
+                        PM_BUFFER_APPEND_LITERAL(buffer, "null");
+                    }
             <%- when Prism::Template::UInt8Field, Prism::Template::UInt32Field -%>
-            pm_buffer_append_decimal(buffer, cast-><%= field.name %>);
+                    pm_buffer_append_decimal(buffer, cast-><%= field.name %>);
             <%- when Prism::Template::Flags -%>
-            size_t flags = 0;
-            pm_buffer_append_byte(buffer, '[');
-            <%- node.flags.values.each_with_index do |value, index| -%>
-            if (PM_NODE_FLAG_P(cast, PM_<%= node.flags.human.upcase %>_<%= value.name %>)) {
-                if (flags != 0) pm_buffer_append_byte(buffer, ',');
-                PM_BUFFER_APPEND_LITERAL(buffer, "\"<%= value.name %>\"");
-                flags++;
-            }
-            <%- end -%>
-            pm_buffer_append_byte(buffer, ']');
+                    size_t flags = 0;
+                    pm_buffer_append_byte(buffer, '[');
+                    <%- node.flags.values.each_with_index do |value, index| -%>
+                    if (PM_NODE_FLAG_P(cast, PM_<%= node.flags.human.upcase %>_<%= value.name %>)) {
+                        if (flags != 0) pm_buffer_append_byte(buffer, ',');
+                        PM_BUFFER_APPEND_LITERAL(buffer, "\"<%= value.name %>\"");
+                        flags++;
+                    }
+                    <%- end -%>
+                    pm_buffer_append_byte(buffer, ']');
             <%- when Prism::Template::IntegerField -%>
-            pm_integer_string(buffer, &cast-><%= field.name %>);
+                    pm_integer_string(buffer, &cast-><%= field.name %>);
             <%- when Prism::Template::DoubleField -%>
-            bool <%= field.name %>_finite = pm_double_finite_p(cast-><%= field.name %>);
-            if (!<%= field.name %>_finite) pm_buffer_append_byte(buffer, '"');
-            pm_double_string(buffer, cast-><%= field.name %>);
-            if (!<%= field.name %>_finite) pm_buffer_append_byte(buffer, '"');
+                    bool <%= field.name %>_finite = pm_double_finite_p(cast-><%= field.name %>);
+                    if (!<%= field.name %>_finite) pm_buffer_append_byte(buffer, '"');
+                    pm_double_string(buffer, cast-><%= field.name %>);
+                    if (!<%= field.name %>_finite) pm_buffer_append_byte(buffer, '"');
             <%- else -%>
             <%- raise %>
             <%- end -%>
+                }
             <%- end -%>
+                    PRISM_FALLTHROUGH
+                case <%= fields.length + 1 %>:
+                    pm_buffer_append_byte(buffer, '}');
+                    break;
+                default:
+                    break;
+            }
 
-            pm_buffer_append_byte(buffer, '}');
             break;
         }
         <%- end -%>
         case PM_SCOPE_NODE:
             break;
+    }
+}
+
+/**
+ * Dump JSON to the given buffer. The walk keeps the nodes it is dumping on an
+ * explicit stack, so that long call chains and operator chains, which the
+ * parser builds in a loop, can be dumped regardless of the size of the C
+ * stack.
+ */
+void
+pm_dump_json(pm_buffer_t *buffer, const pm_parser_t *parser, const pm_node_t *node) {
+    pm_dump_json_stack_t stack;
+    stack.frames = stack.inline_frames;
+    stack.size = 0;
+    stack.capacity = PM_DUMP_JSON_STACK_INLINE_CAPACITY;
+
+    pm_dump_json_stack_push(&stack, node, 0, 0);
+
+    while (stack.size > 0) {
+        pm_dump_json_frame_t frame = stack.frames[--stack.size];
+        pm_dump_json_frame(buffer, parser, &stack, &frame);
+    }
+
+    if (stack.frames != stack.inline_frames) {
+        xfree_sized(stack.frames, stack.capacity * sizeof(pm_dump_json_frame_t));
     }
 }
 
