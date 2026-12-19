@@ -12,13 +12,20 @@ typedef int pm_prettyprint_unused_t;
 
 #else
 
+#include "prism/compiler/branch.h"
+#include "prism/compiler/fallthrough.h"
 #include "prism/compiler/inline.h"
+#include "prism/internal/allocator.h"
 #include "prism/internal/buffer.h"
 #include "prism/internal/constant_pool.h"
 #include "prism/internal/double.h"
 #include "prism/internal/integer.h"
+#include "prism/internal/oom.h"
+#include "prism/internal/overflow.h"
 #include "prism/internal/parser.h"
 #include "prism/line_offset_list.h"
+
+#include <string.h>
 
 static PRISM_INLINE void
 prettyprint_line_column(pm_buffer_t *output_buffer, pm_line_column_t position) {
@@ -45,8 +52,87 @@ prettyprint_constant(pm_buffer_t *output_buffer, const pm_parser_t *parser, cons
     pm_buffer_append_bytes(output_buffer, constant->start, constant->length);
 }
 
+/**
+ * The number of frames that the pretty print stack holds before it moves to
+ * the heap.
+ */
+#define PRETTYPRINT_STACK_INLINE_CAPACITY 64
+
+/**
+ * A node that is being printed. The field and index record where printing
+ * resumes once the child that interrupted it has been printed, and the prefix
+ * length restores the indentation of the node.
+ */
+typedef struct {
+    /** The node being printed. */
+    const pm_node_t *node;
+
+    /** The field to print next, where 0 is the line naming the node. */
+    size_t field;
+
+    /** The element to print next when the field is a list of nodes. */
+    size_t index;
+
+    /** The length of the prefix buffer for this node. */
+    size_t prefix_length;
+} prettyprint_frame_t;
+
+/**
+ * The explicit stack of nodes that are being printed, so that pretty printing
+ * deeply nested trees does not depend on the size of the C stack.
+ */
+typedef struct {
+    /** The frames on the stack, the last of which is printed next. */
+    prettyprint_frame_t *frames;
+
+    /** The number of frames on the stack. */
+    size_t size;
+
+    /** The number of frames that fit in the current allocation. */
+    size_t capacity;
+
+    /** The storage used until the stack outgrows it. */
+    prettyprint_frame_t inline_frames[PRETTYPRINT_STACK_INLINE_CAPACITY];
+} prettyprint_stack_t;
+
+/**
+ * Push a frame onto the pretty print stack, growing it onto the heap if
+ * necessary.
+ */
 static void
-prettyprint_node(pm_buffer_t *output_buffer, const pm_parser_t *parser, const pm_node_t *node, pm_buffer_t *prefix_buffer) {
+prettyprint_stack_push(prettyprint_stack_t *stack, const pm_node_t *node, size_t field, size_t index, size_t prefix_length) {
+    if (PRISM_UNLIKELY(stack->size == stack->capacity)) {
+        if (PRISM_UNLIKELY(stack->capacity > SIZE_MAX / 2)) pm_overflow();
+
+        size_t capacity = stack->capacity * 2;
+        if (PRISM_UNLIKELY(capacity > SIZE_MAX / sizeof(prettyprint_frame_t))) pm_overflow();
+
+        prettyprint_frame_t *frames;
+        if (stack->frames == stack->inline_frames) {
+            frames = (prettyprint_frame_t *) xmalloc(capacity * sizeof(prettyprint_frame_t));
+            if (PRISM_UNLIKELY(frames == NULL)) PRISM_OOM();
+            memcpy(frames, stack->inline_frames, stack->size * sizeof(prettyprint_frame_t));
+        } else {
+            frames = (prettyprint_frame_t *) xrealloc_sized(stack->frames, capacity * sizeof(prettyprint_frame_t), stack->capacity * sizeof(prettyprint_frame_t));
+            if (PRISM_UNLIKELY(frames == NULL)) PRISM_OOM();
+        }
+
+        stack->frames = frames;
+        stack->capacity = capacity;
+    }
+
+    stack->frames[stack->size++] = (prettyprint_frame_t) { .node = node, .field = field, .index = index, .prefix_length = prefix_length };
+}
+
+/**
+ * Print the given frame's node from its field onwards. When a field holds a
+ * child node, this pushes a frame to resume the node after that field and a
+ * frame for the child, and returns so that the child is printed first.
+ */
+static void
+prettyprint_frame(pm_buffer_t *output_buffer, const pm_parser_t *parser, pm_buffer_t *prefix_buffer, prettyprint_stack_t *stack, const prettyprint_frame_t *frame) {
+    const pm_node_t *node = frame->node;
+
     switch (PM_NODE_TYPE(node)) {
         case PM_SCOPE_NODE:
             // We do not need to print a ScopeNode as it's not part of the AST.
@@ -56,122 +142,178 @@ prettyprint_node(pm_buffer_t *output_buffer, const pm_parser_t *parser, const pm
             <%- if !node.flags.nil? || node.fields.any? -%>
             pm_<%= node.human %>_t *cast = (pm_<%= node.human %>_t *) node;
             <%- end -%>
-            PM_BUFFER_APPEND_LITERAL(output_buffer, "@ <%= node.name %> (location: ");
-            prettyprint_location(output_buffer, parser, &node->location);
-            PM_BUFFER_APPEND_LITERAL(output_buffer, ")\n");
-            <%- (fields = [*node.flags, *node.fields]).each_with_index do |field, index| -%>
-            <%- preadd = index == fields.length - 1 ? "    " : "|   " -%>
+            <%- fields = [*node.flags, *node.fields] -%>
+            <%- if fields.any? { |field| field.is_a?(Prism::Template::NodeListField) } -%>
+            size_t list_index = frame->index;
+            <%- end -%>
 
-            // <%= field.name %>
-            {
-                pm_buffer_concat(output_buffer, prefix_buffer);
-                PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+            switch (frame->field) {
+                case 0:
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "@ <%= node.name %> (location: ");
+                    prettyprint_location(output_buffer, parser, &node->location);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, ")\n");
+            <%- fields.each_with_index do |field, index| -%>
+            <%- preadd = index == fields.length - 1 ? "    " : "|   " -%>
+            <%- last = index == fields.length - 1 -%>
+                    PRISM_FALLTHROUGH
+                case <%= index + 1 %>: {
+                    // <%= field.name %>
             <%- case field -%>
             <%- when Prism::Template::NodeField -%>
-                PM_BUFFER_APPEND_LITERAL(output_buffer, "\n");
-
-                size_t prefix_length = prefix_buffer->length;
-                PM_BUFFER_APPEND_LITERAL(prefix_buffer, "<%= preadd %>");
-                pm_buffer_concat(output_buffer, prefix_buffer);
-                prettyprint_node(output_buffer, parser, (pm_node_t *) cast-><%= field.name %>, prefix_buffer);
-                prefix_buffer->length = prefix_length;
-            <%- when Prism::Template::OptionalNodeField -%>
-                if (cast-><%= field.name %> == NULL) {
-                    PM_BUFFER_APPEND_LITERAL(output_buffer, " nil\n");
-                } else {
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
                     PM_BUFFER_APPEND_LITERAL(output_buffer, "\n");
 
+                    <%- unless last -%>
                     size_t prefix_length = prefix_buffer->length;
+                    <%- end -%>
                     PM_BUFFER_APPEND_LITERAL(prefix_buffer, "<%= preadd %>");
                     pm_buffer_concat(output_buffer, prefix_buffer);
-                    prettyprint_node(output_buffer, parser, (pm_node_t *) cast-><%= field.name %>, prefix_buffer);
-                    prefix_buffer->length = prefix_length;
-                }
-            <%- when Prism::Template::StringField -%>
-                PM_BUFFER_APPEND_LITERAL(output_buffer, " \"");
-                pm_buffer_append_source(output_buffer, pm_string_source(&cast-><%= field.name %>), pm_string_length(&cast-><%= field.name %>), PM_BUFFER_ESCAPING_RUBY);
-                PM_BUFFER_APPEND_LITERAL(output_buffer, "\"\n");
-            <%- when Prism::Template::NodeListField -%>
-                PM_BUFFER_APPEND_LITERAL(output_buffer, " (length: ");
-                pm_buffer_append_decimal(output_buffer, cast-><%= field.name %>.size);
-                PM_BUFFER_APPEND_LITERAL(output_buffer, ")\n");
+                    <%- unless last -%>
+                    prettyprint_stack_push(stack, node, <%= index + 2 %>, 0, prefix_length);
+                    <%- end -%>
+                    prettyprint_stack_push(stack, (const pm_node_t *) cast-><%= field.name %>, 0, 0, prefix_buffer->length);
+                    return;
+            <%- when Prism::Template::OptionalNodeField -%>
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    if (cast-><%= field.name %> == NULL) {
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, " nil\n");
+                    } else {
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, "\n");
 
-                size_t last_index = cast-><%= field.name %>.size;
-                for (uint32_t index = 0; index < last_index; index++) {
-                    size_t prefix_length = prefix_buffer->length;
-                    PM_BUFFER_APPEND_LITERAL(prefix_buffer, "<%= preadd %>");
+                        <%- unless last -%>
+                        size_t prefix_length = prefix_buffer->length;
+                        <%- end -%>
+                        PM_BUFFER_APPEND_LITERAL(prefix_buffer, "<%= preadd %>");
+                        pm_buffer_concat(output_buffer, prefix_buffer);
+                        <%- unless last -%>
+                        prettyprint_stack_push(stack, node, <%= index + 2 %>, 0, prefix_length);
+                        <%- end -%>
+                        prettyprint_stack_push(stack, (const pm_node_t *) cast-><%= field.name %>, 0, 0, prefix_buffer->length);
+                        return;
+                    }
+            <%- when Prism::Template::StringField -%>
                     pm_buffer_concat(output_buffer, prefix_buffer);
-                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- ");
-                    pm_buffer_append_string(prefix_buffer, (index == last_index - 1) ? "    " : "|   ", 4);
-                    prettyprint_node(output_buffer, parser, (pm_node_t *) cast-><%= field.name %>.nodes[index], prefix_buffer);
-                    prefix_buffer->length = prefix_length;
-                }
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, " \"");
+                    pm_buffer_append_source(output_buffer, pm_string_source(&cast-><%= field.name %>), pm_string_length(&cast-><%= field.name %>), PM_BUFFER_ESCAPING_RUBY);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "\"\n");
+            <%- when Prism::Template::NodeListField -%>
+                    size_t last_index = cast-><%= field.name %>.size;
+
+                    if (list_index == 0) {
+                        pm_buffer_concat(output_buffer, prefix_buffer);
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, " (length: ");
+                        pm_buffer_append_decimal(output_buffer, cast-><%= field.name %>.size);
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, ")\n");
+                    }
+
+                    if (list_index < last_index) {
+                        size_t prefix_length = prefix_buffer->length;
+                        PM_BUFFER_APPEND_LITERAL(prefix_buffer, "<%= preadd %>");
+                        pm_buffer_concat(output_buffer, prefix_buffer);
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- ");
+                        pm_buffer_append_string(prefix_buffer, (list_index == last_index - 1) ? "    " : "|   ", 4);
+                        <%- if last -%>
+                        if (list_index + 1 < last_index) prettyprint_stack_push(stack, node, <%= index + 1 %>, list_index + 1, prefix_length);
+                        <%- else -%>
+                        prettyprint_stack_push(stack, node, <%= index + 1 %>, list_index + 1, prefix_length);
+                        <%- end -%>
+                        prettyprint_stack_push(stack, (const pm_node_t *) cast-><%= field.name %>.nodes[list_index], 0, 0, prefix_buffer->length);
+                        return;
+                    }
+
+                    list_index = 0;
             <%- when Prism::Template::ConstantField -%>
-                pm_buffer_append_byte(output_buffer, ' ');
-                prettyprint_constant(output_buffer, parser, cast-><%= field.name %>);
-                pm_buffer_append_byte(output_buffer, '\n');
-            <%- when Prism::Template::OptionalConstantField -%>
-                if (cast-><%= field.name %> == 0) {
-                    PM_BUFFER_APPEND_LITERAL(output_buffer, " nil\n");
-                } else {
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
                     pm_buffer_append_byte(output_buffer, ' ');
                     prettyprint_constant(output_buffer, parser, cast-><%= field.name %>);
                     pm_buffer_append_byte(output_buffer, '\n');
-                }
+            <%- when Prism::Template::OptionalConstantField -%>
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    if (cast-><%= field.name %> == 0) {
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, " nil\n");
+                    } else {
+                        pm_buffer_append_byte(output_buffer, ' ');
+                        prettyprint_constant(output_buffer, parser, cast-><%= field.name %>);
+                        pm_buffer_append_byte(output_buffer, '\n');
+                    }
             <%- when Prism::Template::ConstantListField -%>
-                PM_BUFFER_APPEND_LITERAL(output_buffer, " [");
-                for (uint32_t index = 0; index < cast-><%= field.name %>.size; index++) {
-                    if (index != 0) PM_BUFFER_APPEND_LITERAL(output_buffer, ", ");
-                    prettyprint_constant(output_buffer, parser, cast-><%= field.name %>.ids[index]);
-                }
-                PM_BUFFER_APPEND_LITERAL(output_buffer, "]\n");
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, " [");
+                    for (uint32_t index = 0; index < cast-><%= field.name %>.size; index++) {
+                        if (index != 0) PM_BUFFER_APPEND_LITERAL(output_buffer, ", ");
+                        prettyprint_constant(output_buffer, parser, cast-><%= field.name %>.ids[index]);
+                    }
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "]\n");
             <%- when Prism::Template::LocationField -%>
-                pm_location_t *location = &cast-><%= field.name %>;
-                pm_buffer_append_byte(output_buffer, ' ');
-                prettyprint_location(output_buffer, parser, location);
-                PM_BUFFER_APPEND_LITERAL(output_buffer, " = \"");
-                pm_buffer_append_source(output_buffer, parser->start + location->start, (size_t) location->length, PM_BUFFER_ESCAPING_RUBY);
-                PM_BUFFER_APPEND_LITERAL(output_buffer, "\"\n");
-            <%- when Prism::Template::OptionalLocationField -%>
-                pm_location_t *location = &cast-><%= field.name %>;
-                if (location->length == 0) {
-                    PM_BUFFER_APPEND_LITERAL(output_buffer, " nil\n");
-                } else {
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    pm_location_t *location = &cast-><%= field.name %>;
                     pm_buffer_append_byte(output_buffer, ' ');
                     prettyprint_location(output_buffer, parser, location);
                     PM_BUFFER_APPEND_LITERAL(output_buffer, " = \"");
                     pm_buffer_append_source(output_buffer, parser->start + location->start, (size_t) location->length, PM_BUFFER_ESCAPING_RUBY);
                     PM_BUFFER_APPEND_LITERAL(output_buffer, "\"\n");
-                }
+            <%- when Prism::Template::OptionalLocationField -%>
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    pm_location_t *location = &cast-><%= field.name %>;
+                    if (location->length == 0) {
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, " nil\n");
+                    } else {
+                        pm_buffer_append_byte(output_buffer, ' ');
+                        prettyprint_location(output_buffer, parser, location);
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, " = \"");
+                        pm_buffer_append_source(output_buffer, parser->start + location->start, (size_t) location->length, PM_BUFFER_ESCAPING_RUBY);
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, "\"\n");
+                    }
             <%- when Prism::Template::UInt8Field, Prism::Template::UInt32Field -%>
-                pm_buffer_append_byte(output_buffer, ' ');
-                pm_buffer_append_decimal(output_buffer, cast-><%= field.name %>);
-                pm_buffer_append_byte(output_buffer, '\n');
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    pm_buffer_append_byte(output_buffer, ' ');
+                    pm_buffer_append_decimal(output_buffer, cast-><%= field.name %>);
+                    pm_buffer_append_byte(output_buffer, '\n');
             <%- when Prism::Template::Flags -%>
-                bool found = false;
-                <%- field.values.each do |value| -%>
-                if (cast->base.flags & PM_<%= field.human.upcase %>_<%= value.name %>) {
-                    if (found) pm_buffer_append_byte(output_buffer, ',');
-                    PM_BUFFER_APPEND_LITERAL(output_buffer, " <%= value.name.downcase %>");
-                    found = true;
-                }
-                <%- end -%>
-                if (!found) PM_BUFFER_APPEND_LITERAL(output_buffer, " nil");
-                pm_buffer_append_byte(output_buffer, '\n');
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    bool found = false;
+                    <%- field.values.each do |value| -%>
+                    if (cast->base.flags & PM_<%= field.human.upcase %>_<%= value.name %>) {
+                        if (found) pm_buffer_append_byte(output_buffer, ',');
+                        PM_BUFFER_APPEND_LITERAL(output_buffer, " <%= value.name.downcase %>");
+                        found = true;
+                    }
+                    <%- end -%>
+                    if (!found) PM_BUFFER_APPEND_LITERAL(output_buffer, " nil");
+                    pm_buffer_append_byte(output_buffer, '\n');
             <%- when Prism::Template::IntegerField -%>
-                const pm_integer_t *integer = &cast-><%= field.name %>;
-                pm_buffer_append_byte(output_buffer, ' ');
-                pm_integer_string(output_buffer, integer);
-                pm_buffer_append_byte(output_buffer, '\n');
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    const pm_integer_t *integer = &cast-><%= field.name %>;
+                    pm_buffer_append_byte(output_buffer, ' ');
+                    pm_integer_string(output_buffer, integer);
+                    pm_buffer_append_byte(output_buffer, '\n');
             <%- when Prism::Template::DoubleField -%>
-                pm_buffer_append_byte(output_buffer, ' ');
-                pm_double_string(output_buffer, cast-><%= field.name %>);
-                pm_buffer_append_byte(output_buffer, '\n');
+                    pm_buffer_concat(output_buffer, prefix_buffer);
+                    PM_BUFFER_APPEND_LITERAL(output_buffer, "+-- <%= field.name %>:");
+                    pm_buffer_append_byte(output_buffer, ' ');
+                    pm_double_string(output_buffer, cast-><%= field.name %>);
+                    pm_buffer_append_byte(output_buffer, '\n');
             <%- else -%>
             <%- raise -%>
             <%- end -%>
-            }
+                }
             <%- end -%>
+                    break;
+                default:
+                    break;
+            }
 
             break;
         }
@@ -181,11 +323,31 @@ prettyprint_node(pm_buffer_t *output_buffer, const pm_parser_t *parser, const pm
 
 /**
  * Pretty-prints the AST represented by the given node to the given buffer.
+ * The walk keeps the nodes it is printing on an explicit stack, so that long
+ * call chains and operator chains, which the parser builds in a loop, can be
+ * printed regardless of the size of the C stack.
  */
 void
 pm_prettyprint(pm_buffer_t *output_buffer, const pm_parser_t *parser, const pm_node_t *node) {
     pm_buffer_t prefix_buffer = { 0 };
-    prettyprint_node(output_buffer, parser, node, &prefix_buffer);
+
+    prettyprint_stack_t stack;
+    stack.frames = stack.inline_frames;
+    stack.size = 0;
+    stack.capacity = PRETTYPRINT_STACK_INLINE_CAPACITY;
+
+    prettyprint_stack_push(&stack, node, 0, 0, 0);
+
+    while (stack.size > 0) {
+        prettyprint_frame_t frame = stack.frames[--stack.size];
+        prefix_buffer.length = frame.prefix_length;
+        prettyprint_frame(output_buffer, parser, &prefix_buffer, &stack, &frame);
+    }
+
+    if (stack.frames != stack.inline_frames) {
+        xfree_sized(stack.frames, stack.capacity * sizeof(prettyprint_frame_t));
+    }
+
     pm_buffer_cleanup(&prefix_buffer);
 }
 
