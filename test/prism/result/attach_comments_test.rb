@@ -164,6 +164,15 @@ module Prism
       assert_same result.comments.first, result.value.statements.body.first.comments.first
     end
 
+    def test_deep_trees
+      ["1" + "+1" * 20_000, "a" + ".b" * 20_000, "A" + "::B" * 20_000].each do |source|
+        Thread.new do
+          result = Prism.parse("#{source} # c", attach_comments: true)
+          assert_equal ["# c"], result.value.statements.body.first.comments.map(&:slice)
+        end.join
+      end
+    end
+
     def test_without_attach_comments
       result = Prism.parse("foo # c")
       each_node(result.value) { |node| assert_empty node.comments }
