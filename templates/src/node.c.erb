@@ -2,6 +2,7 @@
 #include "prism/internal/node.h"
 
 #include "prism/compiler/branch.h"
+#include "prism/internal/allocator.h"
 #include "prism/internal/arena.h"
 #include "prism/internal/oom.h"
 #include "prism/internal/overflow.h"
@@ -218,46 +219,123 @@ pm_visit_node(const pm_node_t *node, pm_visit_callback_t visitor, void *data) {
 }
 
 /**
- * Visit the children of the given node with the given callback. This is the
- * default behavior for walking the tree that is called from pm_visit_node if
- * the callback returns PM_VISIT_DESCEND. A stop from any child returns false
- * immediately, so that it propagates up through every enclosing call.
+ * The number of nodes that the visit stack holds before it moves to the heap.
  */
-bool
-pm_visit_child_nodes(const pm_node_t *node, pm_visit_callback_t visitor, void *data) {
+#define PM_VISIT_STACK_INLINE_CAPACITY 64
+
+/**
+ * The explicit stack of nodes waiting to be visited, so that visiting deeply
+ * nested trees does not depend on the size of the C stack. Long call chains
+ * and operator chains are parsed in a loop, so their depth is only bounded by
+ * the length of the source.
+ */
+typedef struct {
+    /** The nodes on the stack, the last of which is visited next. */
+    const pm_node_t **nodes;
+
+    /** The number of nodes on the stack. */
+    size_t size;
+
+    /** The number of nodes that fit in the current allocation. */
+    size_t capacity;
+
+    /** The storage used until the stack outgrows it. */
+    const pm_node_t *inline_nodes[PM_VISIT_STACK_INLINE_CAPACITY];
+} pm_visit_stack_t;
+
+/**
+ * Push a node onto the visit stack, growing it onto the heap if necessary.
+ */
+static void
+pm_visit_stack_push(pm_visit_stack_t *stack, const pm_node_t *node) {
+    if (PRISM_UNLIKELY(stack->size == stack->capacity)) {
+        if (PRISM_UNLIKELY(stack->capacity > SIZE_MAX / 2)) pm_overflow();
+
+        size_t capacity = stack->capacity * 2;
+        if (PRISM_UNLIKELY(capacity > SIZE_MAX / sizeof(const pm_node_t *))) pm_overflow();
+
+        const pm_node_t **nodes;
+        if (stack->nodes == stack->inline_nodes) {
+            nodes = (const pm_node_t **) xmalloc(capacity * sizeof(const pm_node_t *));
+            if (PRISM_UNLIKELY(nodes == NULL)) PRISM_OOM();
+            memcpy(nodes, stack->inline_nodes, stack->size * sizeof(const pm_node_t *));
+        } else {
+            nodes = (const pm_node_t **) xrealloc_sized(stack->nodes, capacity * sizeof(const pm_node_t *), stack->capacity * sizeof(const pm_node_t *));
+            if (PRISM_UNLIKELY(nodes == NULL)) PRISM_OOM();
+        }
+
+        stack->nodes = nodes;
+        stack->capacity = capacity;
+    }
+
+    stack->nodes[stack->size++] = node;
+}
+
+/**
+ * Push the children of the given node onto the visit stack in reverse field
+ * order, so that they are popped and visited in field order.
+ */
+static void
+pm_visit_stack_push_children(pm_visit_stack_t *stack, const pm_node_t *node) {
     switch (PM_NODE_TYPE(node)) {
         <%- nodes.each do |node| -%>
-        <%- if (fields = node.fields.select { |field| field.is_a?(Prism::Template::NodeField) || field.is_a?(Prism::Template::OptionalNodeField) || field.is_a?(Prism::Template::NodeListField) }).any? -%>
+        <%- next if node.child_fields.empty? -%>
         case <%= node.type %>: {
             const pm_<%= node.human %>_t *cast = (const pm_<%= node.human %>_t *) node;
-            <%- fields.each do |field| -%>
-
-            // Visit the <%= field.name %> field
+            <%- node.child_fields.reverse_each do |field| -%>
             <%- case field -%>
             <%- when Prism::Template::NodeField -%>
-            if (!pm_visit_node((const pm_node_t *) cast-><%= field.name %>, visitor, data)) return false;
+            pm_visit_stack_push(stack, (const pm_node_t *) cast-><%= field.name %>);
             <%- when Prism::Template::OptionalNodeField -%>
-            if (cast-><%= field.name %> != NULL && !pm_visit_node((const pm_node_t *) cast-><%= field.name %>, visitor, data)) return false;
+            if (cast-><%= field.name %> != NULL) pm_visit_stack_push(stack, (const pm_node_t *) cast-><%= field.name %>);
             <%- when Prism::Template::NodeListField -%>
-            const pm_node_list_t *<%= field.name %> = &cast-><%= field.name %>;
-            for (size_t index = 0; index < <%= field.name %>->size; index++) {
-                if (!pm_visit_node(<%= field.name %>->nodes[index], visitor, data)) return false;
+            for (size_t index = cast-><%= field.name %>.size; index > 0; index--) {
+                pm_visit_stack_push(stack, cast-><%= field.name %>.nodes[index - 1]);
             }
             <%- end -%>
             <%- end -%>
-
             break;
         }
-        <%- else -%>
-        case <%= node.type %>:
-            break;
         <%- end -%>
-        <%- end -%>
-        case PM_SCOPE_NODE:
+        default:
             break;
     }
+}
 
-    return true;
+/**
+ * Visit the children of the given node with the given callback. This is the
+ * default behavior for walking the tree that is called from pm_visit_node if
+ * the callback returns PM_VISIT_DESCEND. The walk keeps the nodes it has yet
+ * to visit on an explicit stack, so a stop from any descendant ends it
+ * immediately and returns false.
+ */
+bool
+pm_visit_child_nodes(const pm_node_t *node, pm_visit_callback_t visitor, void *data) {
+    pm_visit_stack_t stack;
+    stack.nodes = stack.inline_nodes;
+    stack.size = 0;
+    stack.capacity = PM_VISIT_STACK_INLINE_CAPACITY;
+
+    pm_visit_stack_push_children(&stack, node);
+    bool completed = true;
+
+    while (stack.size > 0) {
+        const pm_node_t *current = stack.nodes[--stack.size];
+        pm_visit_result_t result = visitor(current, data);
+
+        if (result == PM_VISIT_STOP) {
+            completed = false;
+            break;
+        }
+
+        if (result == PM_VISIT_DESCEND) pm_visit_stack_push_children(&stack, current);
+    }
+
+    if (stack.nodes != stack.inline_nodes) {
+        xfree_sized(stack.nodes, stack.capacity * sizeof(const pm_node_t *));
+    }
+
+    return completed;
 }
 <%- nodes.each do |node| -%>
 
